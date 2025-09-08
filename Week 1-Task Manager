@@ -1,0 +1,461 @@
+import json
+import os
+from dataclasses import dataclass, asdict, field
+from datetime import datetime, timedelta
+import tkinter as tk
+from tkinter import ttk, messagebox
+from typing import List, Optional
+
+APP_TITLE = "Task Manager"
+DATA_FILE = "tasks.json"
+DATE_FMT = "%Y-%m-%d %H:%M"  # Example: 2025-08-25 09:30
+
+STATUS_OPTIONS = ["Pending", "In Progress", "Done", "Blocked"]
+PRIORITY_OPTIONS = ["Low", "Medium", "High", "Critical"]
+
+
+@dataclass
+class Task:
+    id: int
+    title: str
+    description: str
+    due: Optional[str]  # stored as string in DATE_FMT or ""
+    status: str = "Pending"
+    priority: str = "Medium"
+    reminded: bool = False  # internal flag to prevent repeated popups
+
+    def due_dt(self) -> Optional[datetime]:
+        if self.due:
+            try:
+                return datetime.strptime(self.due, DATE_FMT)
+            except ValueError:
+                return None
+        return None
+
+
+class TaskStore:
+    def __init__(self, path: str):
+        self.path = path
+        self.tasks: List[Task] = []
+        self._next_id = 1
+        self.load()
+
+    def load(self):
+        if os.path.exists(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                self._next_id = raw.get("next_id", 1)
+                self.tasks = [Task(**t) for t in raw.get("tasks", [])]
+            except Exception as e:
+                messagebox.showerror("Error", f"Failed to load tasks: {e}")
+        else:
+            self.save()  # initialize file
+
+    def save(self):
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump({"next_id": self._next_id, "tasks": [asdict(t) for t in self.tasks]}, f, indent=2)
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to save tasks: {e}")
+
+    def add(self, task: Task):
+        task.id = self._next_id
+        self._next_id += 1
+        self.tasks.append(task)
+        self.save()
+
+    def update(self, task: Task):
+        for i, t in enumerate(self.tasks):
+            if t.id == task.id:
+                self.tasks[i] = task
+                break
+        self.save()
+
+    def delete(self, task_id: int):
+        self.tasks = [t for t in self.tasks if t.id != task_id]
+        self.save()
+
+    def get(self, task_id: int) -> Optional[Task]:
+        for t in self.tasks:
+            if t.id == task_id:
+                return t
+        return None
+
+
+class TaskManagerApp(ttk.Frame):
+    def __init__(self, master):
+        super().__init__(master)
+        self.master = master
+        self.store = TaskStore(DATA_FILE)
+        self.reminder_minutes = tk.IntVar(value=30)
+        self.filter_status = tk.StringVar(value="All")
+        self.search_text = tk.StringVar(value="")
+
+        self._build_ui()
+        self._populate()
+        self._schedule_reminder_check()
+
+    # -------------------- UI --------------------
+    def _build_ui(self):
+        self.master.title(APP_TITLE)
+        self.master.geometry("1000x600")
+        self.master.minsize(900, 520)
+
+        # Top controls frame
+        top = ttk.Frame(self.master, padding=8)
+        top.pack(side=tk.TOP, fill=tk.X)
+
+        ttk.Label(top, text="Title:").grid(row=0, column=0, sticky=tk.W, padx=(0,4))
+        self.title_entry = ttk.Entry(top, width=40)
+        self.title_entry.grid(row=0, column=1, sticky=tk.W)
+
+        ttk.Label(top, text="Due (YYYY-MM-DD HH:MM):").grid(row=0, column=2, sticky=tk.W, padx=(12,4))
+        self.due_entry = ttk.Entry(top, width=20)
+        self.due_entry.grid(row=0, column=3, sticky=tk.W)
+
+        ttk.Label(top, text="Status:").grid(row=0, column=4, sticky=tk.W, padx=(12,4))
+        self.status_cb = ttk.Combobox(top, values=STATUS_OPTIONS, state="readonly", width=14)
+        self.status_cb.set(STATUS_OPTIONS[0])
+        self.status_cb.grid(row=0, column=5, sticky=tk.W)
+
+        ttk.Label(top, text="Priority:").grid(row=0, column=6, sticky=tk.W, padx=(12,4))
+        self.priority_cb = ttk.Combobox(top, values=PRIORITY_OPTIONS, state="readonly", width=12)
+        self.priority_cb.set("Medium")
+        self.priority_cb.grid(row=0, column=7, sticky=tk.W)
+
+        # Row 2
+        ttk.Label(top, text="Description:").grid(row=1, column=0, sticky=tk.NW, pady=(8,0))
+        self.desc_text = tk.Text(top, width=60, height=4)
+        self.desc_text.grid(row=1, column=1, columnspan=3, sticky=tk.W, pady=(8,0))
+
+        ttk.Label(top, text="Reminder (min):").grid(row=1, column=4, sticky=tk.W, padx=(12,4), pady=(8,0))
+        self.reminder_spin = ttk.Spinbox(top, from_=0, to=1440, textvariable=self.reminder_minutes, width=10)
+        self.reminder_spin.grid(row=1, column=5, sticky=tk.W, pady=(8,0))
+
+        # Buttons
+        btns = ttk.Frame(top)
+        btns.grid(row=1, column=6, columnspan=2, sticky=tk.E, pady=(8,0))
+        ttk.Button(btns, text="Add", command=self.add_task).grid(row=0, column=0, padx=4)
+        ttk.Button(btns, text="Update", command=self.update_task).grid(row=0, column=1, padx=4)
+        ttk.Button(btns, text="Delete", command=self.delete_task).grid(row=0, column=2, padx=4)
+        ttk.Button(btns, text="Mark Done", command=self.mark_done).grid(row=0, column=3, padx=4)
+        ttk.Button(btns, text="Clear Form", command=self.clear_form).grid(row=0, column=4, padx=4)
+
+        # Filters/Search
+        filter_frame = ttk.Frame(self.master, padding=(8,0))
+        filter_frame.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(filter_frame, text="Filter:").pack(side=tk.LEFT)
+        status_options = ["All"] + STATUS_OPTIONS
+        ttk.Combobox(filter_frame, values=status_options, textvariable=self.filter_status, state="readonly", width=16).pack(side=tk.LEFT, padx=6)
+        ttk.Label(filter_frame, text="Search:").pack(side=tk.LEFT)
+        search_entry = ttk.Entry(filter_frame, textvariable=self.search_text, width=32)
+        search_entry.pack(side=tk.LEFT, padx=4)
+        ttk.Button(filter_frame, text="Apply", command=self._populate).pack(side=tk.LEFT, padx=6)
+        ttk.Button(filter_frame, text="Export JSON", command=self.export_json).pack(side=tk.RIGHT)
+        ttk.Button(filter_frame, text="Import JSON", command=self.import_json).pack(side=tk.RIGHT, padx=(0,6))
+
+        # Treeview
+        cols = ("id", "title", "due", "status", "priority")
+        self.tree = ttk.Treeview(self.master, columns=cols, show="headings")
+        for c, text, w in [
+            ("id", "ID", 50),
+            ("title", "Title", 300),
+            ("due", "Due", 160),
+            ("status", "Status", 120),
+            ("priority", "Priority", 100),
+        ]:
+            self.tree.heading(c, text=text, command=lambda col=c: self._sort_by(col, False))
+            self.tree.column(c, width=w, anchor=tk.W)
+
+        self.tree.pack(expand=True, fill=tk.BOTH, padx=8, pady=8)
+
+        self.tree.bind("<Double-1>", self.on_row_double_click)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+
+        # Row colors via tags
+        self.tree.tag_configure("overdue", foreground="#b00020")
+        self.tree.tag_configure("due_soon", foreground="#b36b00")
+        self.tree.tag_configure("done", foreground="#1b5e20")
+
+        # Status bar
+        self.statusbar = ttk.Label(self.master, text="Ready", anchor=tk.W)
+        self.statusbar.pack(side=tk.BOTTOM, fill=tk.X)
+
+        # Nice ttk theme tweaks
+        style = ttk.Style()
+        try:
+            if self.master.tk.call("tk", "windowingsystem") == "aqua":
+                style.theme_use("aqua")
+            else:
+                style.theme_use("clam")
+        except Exception:
+            pass
+
+    # -------------------- Helpers --------------------
+    def _parse_due(self, s: str) -> Optional[datetime]:
+        s = s.strip()
+        if not s:
+            return None
+        try:
+            return datetime.strptime(s, DATE_FMT)
+        except ValueError:
+            return None
+
+    def _populate(self):
+        # Clear
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+
+        # Prepare filters
+        f_status = self.filter_status.get()
+        query = self.search_text.get().lower().strip()
+
+        now = datetime.now()
+        soon_delta = timedelta(minutes=self.reminder_minutes.get())
+
+        count = 0
+        for t in self.store.tasks:
+            if f_status != "All" and t.status != f_status:
+                continue
+            if query:
+                if query not in t.title.lower() and query not in t.description.lower():
+                    continue
+
+            due = t.due or ""
+            tag = ""
+            dt = t.due_dt()
+            if t.status == "Done":
+                tag = "done"
+            elif dt is not None:
+                if dt < now:
+                    tag = "overdue"
+                elif dt <= now + soon_delta:
+                    tag = "due_soon"
+
+            self.tree.insert("", tk.END, iid=str(t.id), values=(t.id, t.title, due, t.status, t.priority), tags=(tag,))
+            count += 1
+
+        self.statusbar.config(text=f"Showing {count} task(s)")
+
+    def _schedule_reminder_check(self):
+        # check every 60 seconds
+        self.master.after(60_000, self._reminder_check)
+
+    def _reminder_check(self):
+        now = datetime.now()
+        window = timedelta(minutes=self.reminder_minutes.get())
+        for t in self.store.tasks:
+            if t.status == "Done":
+                continue
+            dt = t.due_dt()
+            if dt is None:
+                continue
+            if not t.reminded and now <= dt <= now + window:
+                messagebox.showwarning("Upcoming Task", f"'{t.title}' is due at {t.due}")
+                t.reminded = True
+        self.store.save()
+        self._populate()
+        self._schedule_reminder_check()
+
+    def _selected_task_id(self) -> Optional[int]:
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        try:
+            return int(sel[0])
+        except ValueError:
+            return None
+
+    def _sort_by(self, col: str, descending: bool):
+        # Get data to sort
+        data = []
+        for iid in self.tree.get_children(""):
+            vals = self.tree.item(iid, "values")
+            data.append((vals, iid))
+
+        def convert(val):
+            if col == "id":
+                return int(val)
+            if col == "due":
+                try:
+                    return datetime.strptime(val, DATE_FMT)
+                except Exception:
+                    return datetime.max
+            return val.lower()
+
+        idx = {"id": 0, "title": 1, "due": 2, "status": 3, "priority": 4}[col]
+        data.sort(key=lambda x: convert(x[0][idx]), reverse=descending)
+
+        for i, (_, iid) in enumerate(data):
+            self.tree.move(iid, "", i)
+
+        # Toggle sort next click
+        self.tree.heading(col, command=lambda c=col: self._sort_by(c, not descending))
+
+    # -------------------- Event handlers --------------------
+    def on_row_double_click(self, event):
+        self.on_select(event)
+
+    def on_select(self, event):
+        task_id = self._selected_task_id()
+        if task_id is None:
+            return
+        task = self.store.get(task_id)
+        if not task:
+            return
+        self.title_entry.delete(0, tk.END)
+        self.title_entry.insert(0, task.title)
+        self.due_entry.delete(0, tk.END)
+        self.due_entry.insert(0, task.due or "")
+        self.status_cb.set(task.status)
+        self.priority_cb.set(task.priority)
+        self.desc_text.delete("1.0", tk.END)
+        self.desc_text.insert(tk.END, task.description)
+
+    # -------------------- CRUD --------------------
+    def add_task(self):
+        title = self.title_entry.get().strip()
+        if not title:
+            messagebox.showerror("Validation", "Title is required.")
+            return
+        due_str = self.due_entry.get().strip()
+        if due_str:
+            if self._parse_due(due_str) is None:
+                messagebox.showerror("Validation", f"Invalid due date/time. Use format: {DATE_FMT}")
+                return
+        task = Task(
+            id=0,
+            title=title,
+            description=self.desc_text.get("1.0", tk.END).strip(),
+            due=due_str or "",
+            status=self.status_cb.get(),
+            priority=self.priority_cb.get(),
+            reminded=False,
+        )
+        self.store.add(task)
+        self.clear_form()
+        self._populate()
+
+    def update_task(self):
+        task_id = self._selected_task_id()
+        if task_id is None:
+            messagebox.showinfo("Update", "Please select a task to update.")
+            return
+        title = self.title_entry.get().strip()
+        if not title:
+            messagebox.showerror("Validation", "Title is required.")
+            return
+        due_str = self.due_entry.get().strip()
+        if due_str and self._parse_due(due_str) is None:
+            messagebox.showerror("Validation", f"Invalid due date/time. Use format: {DATE_FMT}")
+            return
+        old = self.store.get(task_id)
+        reminded = old.reminded if old else False
+        # Reset reminder if due changed
+        if old and (old.due or "") != (due_str or ""):
+            reminded = False
+        task = Task(
+            id=task_id,
+            title=title,
+            description=self.desc_text.get("1.0", tk.END).strip(),
+            due=due_str or "",
+            status=self.status_cb.get(),
+            priority=self.priority_cb.get(),
+            reminded=reminded,
+        )
+        self.store.update(task)
+        self._populate()
+
+    def delete_task(self):
+        task_id = self._selected_task_id()
+        if task_id is None:
+            messagebox.showinfo("Delete", "Please select a task to delete.")
+            return
+        if messagebox.askyesno("Confirm", "Delete selected task?"):
+            self.store.delete(task_id)
+            self.clear_form()
+            self._populate()
+
+    def mark_done(self):
+        task_id = self._selected_task_id()
+        if task_id is None:
+            messagebox.showinfo("Mark Done", "Please select a task to mark as done.")
+            return
+        t = self.store.get(task_id)
+        if not t:
+            return
+        t.status = "Done"
+        t.reminded = True
+        self.store.update(t)
+        self._populate()
+
+    def clear_form(self):
+        self.title_entry.delete(0, tk.END)
+        self.due_entry.delete(0, tk.END)
+        self.status_cb.set(STATUS_OPTIONS[0])
+        self.priority_cb.set("Medium")
+        self.desc_text.delete("1.0", tk.END)
+        self.tree.selection_remove(self.tree.selection())
+
+    # -------------------- Import/Export --------------------
+    def export_json(self):
+        # Save a snapshot export file alongside DATA_FILE
+        try:
+            snap_path = f"tasks_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            with open(snap_path, "w", encoding="utf-8") as f:
+                json.dump([asdict(t) for t in self.store.tasks], f, indent=2)
+            messagebox.showinfo("Export", f"Exported to {snap_path}")
+        except Exception as e:
+            messagebox.showerror("Export Error", str(e))
+
+    def import_json(self):
+        # Import from a simple list-of-task dicts (like export). IDs will be reassigned to avoid conflicts.
+        try:
+            # Lightweight file chooser alternative without external deps: look for files in cwd
+            candidates = [f for f in os.listdir('.') if f.startswith('tasks_export_') and f.endswith('.json')]
+            if not candidates:
+                messagebox.showinfo("Import", "No export files found in current folder.")
+                return
+            # Pick latest by name timestamp
+            candidates.sort(reverse=True)
+            path = candidates[0]
+            if not messagebox.askyesno("Import", f"Import from {path}? This will append tasks."):
+                return
+            with open(path, "r", encoding="utf-8") as f:
+                raw_list = json.load(f)
+            added = 0
+            for tdict in raw_list:
+                # sanitize
+                task = Task(
+                    id=0,
+                    title=str(tdict.get("title", "Untitled"))[:200],
+                    description=str(tdict.get("description", ""))[:5000],
+                    due=str(tdict.get("due", ""))[:16],
+                    status=tdict.get("status", "Pending") if tdict.get("status") in STATUS_OPTIONS else "Pending",
+                    priority=tdict.get("priority", "Medium") if tdict.get("priority") in PRIORITY_OPTIONS else "Medium",
+                    reminded=False,
+                )
+                self.store.add(task)
+                added += 1
+            messagebox.showinfo("Import", f"Imported {added} task(s)")
+            self._populate()
+        except Exception as e:
+            messagebox.showerror("Import Error", str(e))
+
+
+def main():
+    root = tk.Tk()
+    app = TaskManagerApp(root)
+    app.pack(fill=tk.BOTH, expand=True)
+    # Prefill due field with helpful example: now + 2 hours
+    try:
+        ex = (datetime.now() + timedelta(hours=2)).strftime(DATE_FMT)
+        app.due_entry.insert(0, ex)
+    except Exception:
+        pass
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
